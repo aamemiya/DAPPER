@@ -182,3 +182,7 @@ from .extended import ExtKF, ExtRTS
 from .other import LNETF, RHF
 from .particle import OptPF, PartFilt, PFa, PFxN, PFxN_EnKF
 from .variational import Var4D, iEnKS
+
+### user defined
+from .user import iEnKS_ext, Var3D_grad, Var4D_reduce
+
