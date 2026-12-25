@@ -23,6 +23,7 @@ from dapper.tools.seeding import set_seed
 
 from .integration import with_recursion, with_rk4
 from .utils import Id_Obs, ens_compatible, linspace_int, partial_Id_Obs
+from .utils import partial_func_Obs
 
 
 class HiddenMarkovModel(YamlRepr):

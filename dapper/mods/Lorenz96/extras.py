@@ -27,7 +27,8 @@ def d2x_dtdx(x):
 def dstep_dx(x, t, dt):
     """Compute resolvent (propagator) of the TLM. I.e. the Jacobian of `step(x)`."""
     # For L96, method='analytic' >> 'approx'
-    return integrate_TLM(d2x_dtdx(x), dt, method="analytic")
+###    return integrate_TLM(d2x_dtdx(x), dt, method="analytic")
+    return integrate_TLM(d2x_dtdx(x), dt, method="approx")
 
 
 # Add some non-default liveplotters

@@ -177,6 +177,33 @@ def partial_Id_Obs(Nx, obs_inds):
     }
     return Obs
 
+def partial_func_Obs(Nx, obs_inds):
+    Ny = len(obs_inds)
+
+    xlim=3
+
+#    def myfunc(x):
+#        return xlim * np.tanh(x / xlim)
+    def myfunc(x):
+        return np.sign(x) * xlim * (x / xlim)**2
+
+    @ens_compatible
+    def model(x):
+        return myfunc(x[obs_inds])
+
+    def linear(x):
+        H = np.zeros((Ny, Nx))
+#        H[range(Ny), obs_inds] = 1 / ( np.cosh(x[obs_inds]/xlim) )**2
+        H[range(Ny), obs_inds] = 2 * np.abs(x[obs_inds] / xlim) 
+        return H
+
+    Obs = {
+        "M": Ny,
+        "model": model,
+        "linear": linear,
+    }
+    return Obs
+
 
 def Id_Obs(Nx):
     """Specify identity observations of entire state.

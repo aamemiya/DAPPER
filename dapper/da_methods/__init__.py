@@ -184,5 +184,5 @@ from .particle import OptPF, PartFilt, PFa, PFxN, PFxN_EnKF
 from .variational import Var4D, iEnKS
 
 ### user defined
-from .user import iEnKS_ext, Var3D_grad, Var4D_reduce
-
+from .user import iEnKS_ext, Var3D_grad, Var4D_reduce, EKF
+#from .variational import iEnKS_ext, Var3D_grad, Var4D_reduce

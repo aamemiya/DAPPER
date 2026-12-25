@@ -22,7 +22,7 @@ class Comps:
     """Curtail heavy computations."""
 
     error_only: bool = False
-    max_spectral: int = 51
+    max_spectral: int = 81
 
 
 @dataclass

@@ -20,6 +20,78 @@ from dapper.tools.linalg import mrdiv
 from dapper.da_methods.variational import var_method
 from . import da_method
 
+class EKF(da_method):
+    """Extended Kalman Filter.
+    """
+
+    B: Optional[np.ndarray] = None
+    xB: float = 1.0
+    Q: Optional[np.ndarray] = None
+    xQ: float = 0.0
+
+    def assimilate(self, HMM, xx, yy):
+        Id = np.eye(HMM.Nx)
+
+        ### B as initial P 
+        if isinstance(self.B, np.ndarray):
+            # compare ndarray 1st to avoid == error for ndarray
+            B = self.B.astype(float)
+        elif self.B in (None, "clim"):
+            # Use climatological cov, estimated from truth
+            B = np.cov(xx.T)
+        elif self.B == "eye":
+            B = Id
+        else:
+            raise ValueError("Bad input B.")
+        B *= self.xB
+
+        ### System noise Q 
+        if isinstance(self.Q, np.ndarray):
+            # compare ndarray 1st to avoid == error for ndarray
+            Q = self.Q.astype(float)
+        elif self.Q == "clim":
+            # Use climatological cov, estimated from truth
+            Q = np.cov(xx.T)
+        elif self.Q in (None, "eye"):
+            Q = Id
+        else:
+            raise ValueError("Bad input Q.")
+        Q *= self.xQ
+
+
+        # ONLY USED FOR DIAGNOSTICS, not to change the Kalman gain.
+        CC = 2 * np.cov(xx.T)
+        L = series.estimate_corr_length(center(xx)[0].ravel(order="F"))
+        P = HMM.X0.C.full
+        SM = fit_sigmoid(P.trace() / CC.trace(), L, 0)
+
+        # Init
+        mu = HMM.X0.mu
+        P = B
+
+        self.stats.assess(0, mu=mu, Cov=P)
+
+        for k, ko, t, dt in progbar(HMM.tseq.ticker):
+            # Forecast
+            mu = HMM.Dyn(mu, t - dt, dt)
+            M = HMM.Dyn.linear(mu, t - dt, dt)
+            # P_f
+            P = M.T @ P @ M + Q
+
+            if ko is not None:
+                self.stats.assess(k, ko, "f", mu=mu, Cov=P)
+
+                # Analysis
+                H = HMM.Obs(ko).linear(mu)
+                KG = mrdiv(P @ H.T, H @ P @ H.T + HMM.Obs(ko).noise.C.full)
+                mu = mu + KG @ (yy[ko] - HMM.Obs(ko)(mu))
+
+                # P_a
+                P = (Id - KG @ H) @ P
+
+            self.stats.assess(k, ko, mu=mu, Cov=P)
+
+
 class iEnKS_ext(da_method, var_method):
     """Iterative EnKS extended
     - option to use a separate "control" member for first guess
@@ -36,6 +108,8 @@ class iEnKS_ext(da_method, var_method):
     use_tlm: bool = False ### set use_tlm=True and use_ctl=True for hybrid 4DVar
     Nc: int = 0 ### number of basis vectors for climatological B12
     xB: float = 1.0 
+    
+    ko_monit = 100
 
     def assimilate(self, HMM, xx, yy):
         Ko = HMM.tseq.Ko
@@ -86,6 +160,29 @@ class iEnKS_ext(da_method, var_method):
 
             # Assimilation (if ∃ "not-fully-assimlated" Obs).
             if ko <= Ko:
+
+                if ko == self.ko_monit : 
+
+                    self.use_tlm = True
+
+                    E = iEnKS_ext_update_monit(
+                        self.upd_a,
+                        E,
+                        Bc12,
+                        DAW,
+                        HMM,
+                        self.stats,
+                        yy[ko],
+                        (k, ko, t),
+                        Rm12,
+                        (self.nIter, self.wtol),
+                        self.use_ctl,
+                        self.use_tlm,
+                    )
+
+                    raise ValueError("Stop here.")
+
+
                 E = iEnKS_ext_update(
                     self.upd_a,
                     E,
@@ -122,7 +219,6 @@ class iEnKS_ext(da_method, var_method):
                E = xc + X0
 
         self.stats.assess(k, Ko, "is", E=E)
-
 
 def iEnKS_ext_update(upd_a, E, Bc12, DAW, HMM, stats, y, time, Rm12, threshold, use_ctl, use_tlm):
     """Perform the iEnKS update.
@@ -161,12 +257,13 @@ def iEnKS_ext_update(upd_a, E, Bc12, DAW, HMM, stats, y, time, Rm12, threshold, 
         # Forecast.
         for kCycle in DAW:
             for k, t, dt in HMM.tseq.cycle(kCycle):  # noqa
-                xc = HMM.Dyn(xc, t - dt, dt)
                 if use_tlm: 
+                    xc = HMM.Dyn(xc, t - dt, dt)
                     X1, _ = center(E)  
                     X1 = X1 @ HMM.Dyn.linear(xc, t - dt, dt) ### (N, Nx) @ (Nx, Nx)
                     E = xc + X1
                 else: 
+                    xc = HMM.Dyn(xc, t - dt, dt)
                     E = HMM.Dyn(E, t - dt, dt)
 
         # Assess forecast stats; store {Xf, T_old} for analysis assessment.
@@ -232,7 +329,154 @@ def iEnKS_ext_update(upd_a, E, Bc12, DAW, HMM, stats, y, time, Rm12, threshold, 
             gradT = -0.5 * Y @ Y0.T + N1 * (np.eye(N) - T)
             T = T + gradT @ Cow1
             Tinv = tinv(T, threshold=N1)
+        w_ext += dw_ext
+        w = w_ext[:N]
+        wc = w_ext[N:]
+        if dw_ext @ dw_ext < wtol * N_ext:
+            break
 
+    # Assess (analysis) stats.
+    # The final_increment is a linearization to
+    # (i) avoid re-running the model and
+    # (ii) reproduce EnKF in case nIter==1.
+    final_increment = (dw_ext[:N] + T - T_old) @ Xf
+    # See docs/images/snippets/iEnKS_Ea.jpg.
+    stats.assess(k, ko, "a", E=E + final_increment)
+    stats.iters.a[ko] = iteration + 1
+
+    # Final (smoothed) estimate of E at [kLag].
+    E = x0 + (w + T) @ X0
+    if Bc12 is not None: 
+        E += wc @ Bc12
+
+    return E
+
+
+def iEnKS_ext_update_monit(upd_a, E, Bc12, DAW, HMM, stats, y, time, Rm12, threshold, use_ctl, use_tlm):
+    """Perform the iEnKS update.
+
+    This implementation includes several flavours and forms,
+    specified by `upd_a` (See `iEnKS`)
+    """
+    # distribute variable
+    k, ko, t = time
+    nIter, wtol = threshold
+    N, Nx = E.shape
+    if Bc12 is not None:
+        Nc, Ncx = Bc12.shape
+        assert Ncx == Nx, "Ncx and Nx does not match"
+    else:
+        Nc = 0
+    # Init iterations.
+    N1 = N - 1
+    N_ext = N + Nc
+    N1_ext = N_ext - 1
+    X0, x0 = center(E)  # Decompose ensemble.
+    w = np.zeros(N)  # Control vector for the mean state.
+    wc = np.zeros(Nc)  # Control vector for the mean state.
+    w_ext = np.zeros(N_ext)  # Control vector for the mean state.
+    T = np.eye(N)  # Anomalies transform matrix.
+    Tinv = np.eye(N)
+    # Explicit Tinv [instead of tinv(T)] allows for merging MDA code
+    # with iEnKS/EnRML code, and flop savings in 'Sqrt' case.
+
+    for iteration in np.arange(nIter):
+        # Reconstruct smoothed ensemble.
+        xc = x0 + w @ X0
+        if Bc12 is not None:
+            xc += wc @ Bc12
+        E = xc + T @ X0
+        X1, _ = center(E)
+
+        print("iter",iteration)
+        print("w")
+        print(w)
+        print("xc, E0, X0 t=0")
+        print(xc)
+        print(E[0,:])
+        print(X1[0,:])
+
+        # Forecast.
+        for kCycle in DAW:
+            for k, t, dt in HMM.tseq.cycle(kCycle):  # noqa
+                print("kCycle, k, t ,dt",kCycle, k, t, dt)
+                if use_tlm: 
+                    X1, _ = center(E)  
+                    X1 = X1 @ HMM.Dyn.linear(xc, t - dt, dt) ### (N, Nx) @ (Nx, Nx)
+                    xc = HMM.Dyn(xc, t - dt, dt)
+                    E = xc + X1
+                else: 
+                    xc = HMM.Dyn(xc, t - dt, dt)
+                    E = HMM.Dyn(E, t - dt, dt)
+                    X1, _ = center(E)
+                print("xc, E1, X1 t=1")
+                print(xc)
+                print(E[0,:])
+                print(X1[0,:])
+
+        # Assess forecast stats; store {Xf, T_old} for analysis assessment.
+        if iteration == 0:
+            stats.assess(k, ko, "f", E=E)
+            Xf, xf = center(E)
+        T_old = T
+
+        if use_tlm:
+            xo = HMM.Obs(ko)(xc)
+            Y = X1 @ HMM.Obs(ko).linear(xc).T ### (N, Nx) @ (Nx, Ny)
+        else: 
+        # Observe.
+            Eo = HMM.Obs(ko)(E)
+        # Prepare analysis.
+            Y, xo = center(Eo)  # Get obs {anomalies, mean}.
+            if use_ctl:
+                xo = HMM.Obs(ko)(xc)
+
+        dy = (y - xo) @ Rm12.T  # Transform obs space.
+        Y = Y @ Rm12.T  # Transform obs space.
+        Y0 = Tinv @ Y  # "De-condition" the obs anomalies.
+
+        if Bc12 is not None: 
+            Yc =  Bc12 @ HMM.Obs(ko).linear(xo).T ### (N, Nx) @ (Nx, Ny)
+            Yc = Yc @ Rm12.T  # Transform obs space.
+            Y_ext = np.concatenate((Y0,Yc),axis=0) ### extended ensemble
+        else:
+            Y_ext = Y0
+
+        V, s, UT = svd0(Y0)  # Decompose Y0.
+        V_ext, s_ext, UT_ext = svd0(Y_ext)  # Decompose (Y0 Yc).
+
+        # Post. cov (approx) of w,
+        # estimated at current iteration, raised to power.
+        def Cowp(expo):
+            return (V * (pad0(s**2, N) + N1) ** -expo) @ V.T
+        def Cowp_ext(expo):
+            return (V_ext * (pad0(s_ext**2, N_ext) + N1_ext) ** -expo) @ V_ext.T
+
+
+        Cow1 = Cowp(1.0)
+        Cow1_ext = Cowp_ext(1.0)
+
+        grad = Y_ext @ dy - w_ext * N1_ext # Cost function gradient
+        dw_ext = grad @ Cow1_ext  # Gauss-Newton step
+        # ETKF-ish". By Bocquet/Sakov.
+        if "Sqrt" in upd_a:
+            # Sqrt-transforms
+            T = Cowp(0.5) * np.sqrt(N1)
+            Tinv = Cowp(-0.5) / np.sqrt(N1)
+            # Tinv saves time [vs tinv(T)] when Nx<N
+        # "EnRML". By Oliver/Chen/Raanes/Evensen/Stordal.
+        elif "PertObs" in upd_a:
+            D = mean0(rng.standard_normal(Y.shape)) if iteration == 0 else D
+            gradT = -(Y + D) @ Y0.T + N1 * (np.eye(N) - T)
+            T = T + gradT @ Cow1
+            # Tinv= tinv(T, threshold=N1)  # unstable
+            Tinv = sla.inv(T + 1)  # the +1 is for stability.
+        # "DEnKF-ish". By Raanes.
+        elif "Order1" in upd_a:
+            # Included for completeness; does not make much sense.
+            gradT = -0.5 * Y @ Y0.T + N1 * (np.eye(N) - T)
+            T = T + gradT @ Cow1
+            Tinv = tinv(T, threshold=N1)
         w_ext += dw_ext
         w = w_ext[:N]
         wc = w_ext[N:]
